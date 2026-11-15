@@ -594,20 +594,34 @@ static inline bool getStrategyByHeuristics(HW hw, GEMMStrategy &strategy, bool l
     s.ka_load = s.kb_load = 16;
     if (!systolic) {
         // Keep eight bytes per integer operand without enlarging the other
-        // operand's load for mixed-precision inputs. Preserve floating-point defaults.
-        s.ka_load = Ta_load.isInteger() ? 8 / Ta_load : 4;
-        s.kb_load = problem.Tb_ext.isInteger() ? 8 / problem.Tb_ext : 4;
+        // operand's load for mixed-precision inputs. Preserve floating-point
+        // defaults, including for integer data computed in f32.
+        s.ka_load = (Ta_load.isInteger() && problem.Ta != Type::f32) ? 8 / Ta_load : 4;
+        s.kb_load = (problem.Tb_ext.isInteger() && problem.Tb != Type::f32) ? 8 / problem.Tb_ext : 4;
     }
 
     auto m_iter = std::max(1, s.unroll[LoopM] / elementsPerGRF<uint32_t>(hw));
+    int ka_slm_copy = 0;
     if (problem.A.layout == MatrixLayout::Pc) {
         s.A.accessType = AccessType::Block;
         s.A_copies = 2;
         s.A.padded = true;
     } else if (!block2DA) {
-        s.A.accessType = AccessType::Block;
-        if (systolic)
-            s.ka_load = (problem.A.layout == MatrixLayout::T) ? 64 / Ta_load / m_iter : 16;
+        // k-contiguous A rows that are not dword aligned cannot use block loads.
+        // Use scattered loads of 32 bytes per row instead, as catalog strategies do.
+        bool scatteredA = (problem.A.layout == MatrixLayout::T) && (problem.A.alignment < 4);
+        s.A.accessType = scatteredA ? AccessType::Scattered : AccessType::Block;
+        if (systolic && problem.A.layout == MatrixLayout::T) {
+            // A is converted to Ta on its way into SLM, so size the loads from
+            // SLM by Ta.
+            int rowBytes = scatteredA ? 32 : 64;
+            s.ka_load = rowBytes / problem.Ta / m_iter;
+            // The copy into SLM reads the memory type. Copy half of rowBytes of
+            // each row per stage, so sub-byte types do not pay for more barriers
+            // per byte of k than 8-bit types.
+            ka_slm_copy = std::min(64, (rowBytes / 2) / Ta_load / m_iter);
+        } else if (systolic)
+            s.ka_load = 16;
         s.slmA = (hw >= HW::XeHP);
     } else if (problem.A.layout == MatrixLayout::T) {
         s.A.accessType = AccessType::Block2DTranspose;
@@ -627,6 +641,10 @@ static inline bool getStrategyByHeuristics(HW hw, GEMMStrategy &strategy, bool l
         if (systolic) {
             s.doubleMasking = true;
             s.kb_load = (problem.B.layout == MatrixLayout::N) ? 32 : 16;
+            // Load k-contiguous B columns that are not dword aligned in 32-byte pieces
+            // to keep their register footprint down.
+            if (problem.B.layout == MatrixLayout::N && problem.B.alignment < 4)
+                s.kb_load = std::min(s.kb_load, 32 / problem.Tb_ext);
         }
         s.slmB = (hw >= HW::XeHP);
     } else if (problem.B.layout == MatrixLayout::T)
@@ -704,7 +722,8 @@ static inline bool getStrategyByHeuristics(HW hw, GEMMStrategy &strategy, bool l
 
     if (s.slmA || s.slmB) {
         s.slmBuffersA = s.slmBuffersB = 1;
-        s.unrollKSLM = std::max(int(s.slmA) * s.ka_load, int(s.slmB) * s.kb_load);
+        s.unrollKSLM = std::max(int(s.slmA) * std::max(s.ka_load, ka_slm_copy),
+                int(s.slmB) * s.kb_load);
 
         // Remainder handling can change an MN copy split to a K split. Keep
         // complete integer crosspacks in each thread's SLM copy in either case.
@@ -723,8 +742,14 @@ static inline bool getStrategyByHeuristics(HW hw, GEMMStrategy &strategy, bool l
             auto kqLoad = [&](int groupK) {
                 return (s.unrollKSLM % groupK == 0) ? s.unrollKSLM : groupK;
             };
-            if (kqLoad(problem.aqGroupK) != kqLoad(problem.bqGroupK))
-                return false;
+            if (kqLoad(problem.aqGroupK) != kqLoad(problem.bqGroupK)) {
+                // A strided along k is copied into SLM one k column at a time
+                // and has no registers left for a deeper chunk.
+                if (problem.A.layout == MatrixLayout::N) return false;
+                // Make the chunk a multiple of both groups.
+                s.unrollKSLM = lcm(s.unrollKSLM,
+                        lcm(problem.aqGroupK, problem.bqGroupK));
+            }
         }
     }
 
