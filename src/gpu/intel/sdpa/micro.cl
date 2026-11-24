@@ -49,6 +49,8 @@ typedef NATIVE_LAYOUT_TYPE(QRY_DATA_T) qry_tile_data_t;
 #endif
 #endif
 
+#define D_MAX_KQ_PADDED MAX(D_MAX_KQ, QRY_SLM_CROSSPACK *SUBGROUP_SIZE)
+
 #ifdef QRY_DT_HF8
 #define FMA_DATA_T half
 typedef half fma_tile_data_t;
@@ -65,25 +67,32 @@ typedef qry_tile_data_t fma_tile_data_t;
 #define S_ELEMS_PER_DWORD 2
 #endif
 
-#if defined(DST_DT_HF8)
-#define CONVERT_TILE_DATA_T(value) \
-    as_native_layout(into_f8_e4m3(convert_float(value)))
-#else
 #define CONVERT_TILE_DATA_T(value) as_native_layout(CONVERT_DATA_T(value))
-#endif
 
 #define CONVERT_TILE_FLOAT_MSK_T(value) \
     into_float(AS_NATIVE_LAYOUT_TYPE(MSK_DATA_T, value))
 
-#if VS_S_FP8
-#ifndef VS_S_FP8_SCALE
-#define VS_S_FP8_SCALE 448.0f
-#endif
-#define CONVERT_TILE_S_FP8_T(v) \
-    as_native_layout(into_f8_e4m3(convert_float(v) * VS_S_FP8_SCALE))
+#if VS_S_QUANT
+/* The probabilities are rounded at runtime scale probs_scale (the reciprocal
+   of the user quantization scale, or 256 when none is given), saturating to
+   the e4m3 maximum. Only usable inside the kernel. */
+#define SCALE_PROBS(v) fmin(convert_float(v) * probs_scale, 448.f)
 #endif
 
-#ifdef QRY_DT_HF8
+#if VS_S_FP8
+#define CONVERT_TILE_S_FP8_T(v) as_native_layout(into_f8_e4m3(SCALE_PROBS(v)))
+#endif
+
+#if VS_S_QUANT && !VS_S_FP8
+#if VS_S_UKERNEL_CVT
+#define CONVERT_TILE_S_QUANT_T(v) as_native_layout(into_half(SCALE_PROBS(v)))
+#else
+#define CONVERT_TILE_S_QUANT_T(v) \
+    as_native_layout(into_half(into_f8_e4m3(SCALE_PROBS(v))))
+#endif
+#endif
+
+#if defined(QRY_DT_HF8)
 #define CONVERT_TILE_FMA_T(v) as_native_layout(into_half(convert_float(v)))
 #else
 #define CONVERT_TILE_FMA_T(v) \
@@ -168,8 +177,8 @@ inline void apply_dropout_s_tile(
 #endif
 
 #if USE_SYSTOLIC_UKERNEL
-DECLARE_2D_TILE(q_tile_type, uint, SUBGROUP_SIZE, D_MAX_KQ / QRY_SLM_CROSSPACK,
-        1, 1, q_tile_sg_n)
+DECLARE_2D_TILE(q_tile_type, uint, SUBGROUP_SIZE,
+        D_MAX_KQ_PADDED / QRY_SLM_CROSSPACK, 1, 1, q_tile_sg_n)
 #else
 DECLARE_2D_TILE(q_tile_type, qry_tile_data_t, SUBGROUP_SIZE, D_MAX_KQ, 1, 1,
         q_tile_sg_n)
@@ -177,31 +186,54 @@ DECLARE_2D_TILE(q_tile_type, qry_tile_data_t, SUBGROUP_SIZE, D_MAX_KQ, 1, 1,
 
 #if BLOCK_Q
 
-#if USE_SYSTOLIC_UKERNEL
-DECLARE_2D_TILE_BLOCK_OPS(q_tile_type, uint, SUBGROUP_SIZE,
-        D_MAX_KQ / QRY_SLM_CROSSPACK, 1, 1, q_tile_sg_n)
-#else
+#if !USE_SYSTOLIC_UKERNEL
 DECLARE_2D_TILE_BLOCK_OPS(q_tile_type, qry_tile_data_t, SUBGROUP_SIZE, D_MAX_KQ,
         1, 1, q_tile_sg_n)
+#elif !defined(QRY_DT_HF8) || QRY_SLM_FP8
+DECLARE_2D_TILE_BLOCK_OPS(q_tile_type, uint, SUBGROUP_SIZE,
+        D_MAX_KQ_PADDED / QRY_SLM_CROSSPACK, 1, 1, q_tile_sg_n)
 #endif
 
 #elif Q_ALIGN < 4
 
 #if USE_SYSTOLIC_UKERNEL && !defined(QRY_DT_HF8)
 DECLARE_2D_TILE_LOAD_PACKED_VEC(q_tile_type, qry_tile_data_t, VEC_TYPE2,
-        SUBGROUP_SIZE, D_MAX_KQ / 2, 1, 1, q_tile_sg_n)
+        as_uint, 2, SUBGROUP_SIZE, D_MAX_KQ / 2, 1, 1, q_tile_sg_n)
 #endif
 
 #endif
 
 #if defined(QRY_DT_HF8) && USE_SYSTOLIC_UKERNEL
+
 #if QRY_SLM_FP8
-DECLARE_2D_TILE_LOAD_PACKED_VEC4_CVT(q_tile_type, QRY_DATA_T, uchar4,
-        as_native_layout, SUBGROUP_SIZE, D_MAX_KQ / 4, 1, 1, q_tile_sg_n)
-#else
-DECLARE_2D_TILE_LOAD_PACKED_VEC_CVT(q_tile_type, QRY_DATA_T, VEC_TYPE2,
-        into_half, SUBGROUP_SIZE, D_MAX_KQ / 2, 1, 1, q_tile_sg_n)
+
+#if !BLOCK_Q
+DECLARE_2D_TILE_LOAD_PACKED_VEC(q_tile_type, uchar, uchar4, as_uint, 4,
+        SUBGROUP_SIZE, D_MAX_KQ / 4, 1, 1, q_tile_sg_n)
 #endif
+
+#else
+
+/* Staged as f16: load the bytes into the layout q_tile_type wants, then widen */
+DECLARE_2D_TILE(
+        q_raw_tile_type, ushort, SUBGROUP_SIZE, D_MAX_KQ / 2, 1, 1, q_tile_sg_n)
+#if BLOCK_Q
+DECLARE_2D_TILE_BLOCK_OPS(
+        q_raw_tile_type, ushort, SUBGROUP_SIZE, D_MAX_KQ / 2, 1, 1, q_tile_sg_n)
+#else
+DECLARE_2D_TILE_LOAD_PACKED_VEC(q_raw_tile_type, uchar, uchar2, as_ushort, 2,
+        SUBGROUP_SIZE, D_MAX_KQ / 2, 1, 1, q_tile_sg_n)
+#endif
+
+inline uint cvt_2f8_e4m3_to_2half(ushort packed) {
+    uchar2 raw = as_uchar2(packed);
+    half2 wide = (half2)(into_half(as_f8_e4m3(raw.s0)),
+            into_half(as_f8_e4m3(raw.s1)));
+    return as_uint(wide);
+}
+
+#endif
+
 #endif
 
 #if BLOCK_A
@@ -441,21 +473,30 @@ inline void tile_load_src1(q_tile_type *Q_tile, const global QRY_DATA_T *Q,
 
 #if USE_SYSTOLIC_UKERNEL
 
-#if defined(QRY_DT_HF8)
-    /* fp8: load bytes and convert to f16 (ldq is in elements). */
-#if QRY_SLM_FP8
-    tile_load_packed_vec4_cvt(Q_tile, Q, m, n, ldq, offset_r, offset_c);
+#if defined(QRY_DT_HF8) && !QRY_SLM_FP8
+    q_raw_tile_type Q_raw;
+    tile_fill(Q_raw, 0);
+#if BLOCK_Q
+    tile_load_block_rem_q(&Q_raw, (global ushort *)Q, n,
+            ldq / QRY_SLM_CROSSPACK, offset_r, offset_c);
 #else
-    tile_load_packed_vec2_cvt(Q_tile, Q, m, n, ldq, offset_r, offset_c);
+    tile_load_packed_vec(
+            &Q_raw, (const global uchar *)Q, m, n, ldq, offset_r, offset_c);
 #endif
+    tile_convert(Q_raw, (*Q_tile), cvt_2f8_e4m3_to_2half);
 #elif BLOCK_Q
-    tile_load_block_rem_q(
-            Q_tile, (global uint *)Q, n, ldq >> 1, offset_r, offset_c);
+    /* ldq is in elements and QRY_SLM_CROSSPACK of them fit one dword. */
+    tile_load_block_rem_q(Q_tile, (global uint *)Q, n, ldq / QRY_SLM_CROSSPACK,
+            offset_r, offset_c);
+#elif defined(QRY_DT_HF8)
+    tile_load_packed_vec(
+            Q_tile, (const global uchar *)Q, m, n, ldq, offset_r, offset_c);
 #elif Q_ALIGN >= 4
     tile_load(Q_tile, (global uint *)Q, (m + 1) >> 1, n, ldq >> 1, offset_r,
             offset_c);
 #else
-    tile_load_packed_vec2(Q_tile, Q, m, n, ldq, offset_r, offset_c);
+    tile_load_packed_vec(Q_tile, (const global qry_tile_data_t *)Q, m, n, ldq,
+            offset_r, offset_c);
 #endif
 
 #else // FMA
@@ -492,10 +533,12 @@ micro_sdpa(const global KEY_DATA_T *K, const global QRY_DATA_T *Q,
         const global SCALE_DATA_T *scale_ptr,
 #endif
         int d_qk, int d_v, int k, int q,
+        const global QRY_ATTR_SCALES_DATA_T *Q_scales,
         const global KEY_ATTR_SCALES_DATA_T *K_scales,
         const global KEY_ATTR_ZP_DATA_T *K_zp,
         const global VAL_ATTR_SCALES_DATA_T *V_scales,
-        const global VAL_ATTR_ZP_DATA_T *V_zp, const int attn_mask_type
+        const global VAL_ATTR_ZP_DATA_T *V_zp, float probs_scale,
+        float probs_descale, const int attn_mask_type
 #if WITH_ATTN_MASK
         ,
         const global msk_tile_data_t *msk
@@ -585,7 +628,8 @@ micro_sdpa(const global KEY_DATA_T *K, const global QRY_DATA_T *Q,
     /* SLM allocations -- place in one array to work around compiler bug */
     /* Q is staged as QRY_SLM_DATA_T (the f16 an fp8 query is upconverted to).
      * The softmax probabilities are staged separately, as FMA_DATA_T. */
-#define Q_slm_size (D_MAX_KQ * ugemm_kq_wg_tile_n * sizeof(QRY_SLM_DATA_T))
+#define Q_slm_size \
+    (D_MAX_KQ_PADDED * ugemm_kq_wg_tile_n * sizeof(QRY_SLM_DATA_T))
 #define S_slm_size \
     (ugemm_kq_wg_tile_m * ugemm_kq_wg_tile_n * sizeof(S_SLM_DATA_T))
 #define S_sum_slm_size \
@@ -621,11 +665,23 @@ micro_sdpa(const global KEY_DATA_T *K, const global QRY_DATA_T *Q,
             && mask_aligned;
 #endif
 
+#if QRY_SCALES || (KEY_SCALES == QUANTIZE_COMMON)
+    float qk_descale = 1.f;
+#endif
+#if QRY_SCALES
+    Q_scales += QRY_SCALE_BATCH_STRIDE * b1
+#if QRY_SCALE_PER_HEAD
+            + b0
+#endif
+            ;
+    qk_descale *= into_float(*Q_scales);
+#endif
+
 #if KEY_SCALES
     K_scales += k_offset / KEY_GROUP_SIZE;
 #endif
 #if KEY_SCALES == QUANTIZE_COMMON
-    float k_scale = into_float(*K_scales);
+    qk_descale *= into_float(*K_scales);
 #endif
 #if KEY_ZERO_POINTS
     K_zp += k_offset / KEY_GROUP_SIZE / KEY_ZP_ELEMENTS_PER_BYTE;
@@ -648,8 +704,8 @@ micro_sdpa(const global KEY_DATA_T *K, const global QRY_DATA_T *Q,
         tile_load_src1(&Q_tile, Q, d_qk, q_group_size, ldq, 0, wg_j0 + q0_copy);
 
         /* Store Q tile to SLM */
-        tile_store_t_slm_src1(
-                &Q_tile, Q_slm, ugemm_kq_sg_tile_n, D_MAX_KQ, q0_copy, 0);
+        tile_store_t_slm_src1(&Q_tile, Q_slm, ugemm_kq_sg_tile_n,
+                D_MAX_KQ_PADDED, q0_copy, 0);
 
         /* Initialize S column maxima in SLM to -inf */
         for (uint c0 = sg_ij * SUBGROUP_SIZE; c0 < ugemm_kq_wg_tile_n;
@@ -819,8 +875,9 @@ micro_sdpa(const global KEY_DATA_T *K, const global QRY_DATA_T *Q,
 #else
         s_tile_type S_tile
 #endif
-                = ugemm_kq(K, ldk, Q_slm, D_MAX_KQ, k0end, ugemm_kq_wg_tile_n,
-                        d_qk, k0, 0, 0, sg_i_kq, sg_j_kq, ugemm_slm
+                = ugemm_kq(K, ldk, Q_slm, D_MAX_KQ_PADDED, k0end,
+                        ugemm_kq_wg_tile_n, d_qk, k0, 0, 0, sg_i_kq, sg_j_kq,
+                        ugemm_slm
 #if KEY_SCALES == QUANTIZE_2D
                         ,
                         K_scales
@@ -840,9 +897,10 @@ micro_sdpa(const global KEY_DATA_T *K, const global QRY_DATA_T *Q,
         tile_copy_reblock(S_tile_f16, &S_tile);
 #endif
 
-#if KEY_SCALES == QUANTIZE_COMMON
-#define k_scale_op(x) ((x) * k_scale)
-        tile_elementwise(S_tile, k_scale_op);
+#if QRY_SCALES || (KEY_SCALES == QUANTIZE_COMMON)
+#define qk_descale_op(x) ((x) * qk_descale)
+        tile_elementwise(S_tile, qk_descale_op);
+#undef qk_descale_op
 #endif
 
         /* Apply attention mask */
@@ -968,15 +1026,20 @@ micro_sdpa(const global KEY_DATA_T *K, const global QRY_DATA_T *Q,
 #if USE_SYSTOLIC_UKERNEL
         s_tile_type_packed S_tile_packed;
 #if VS_S_FP8
-        tile_copy_to_vec4_cvt(
-                S_tile, S_tile_packed, uchar4, CONVERT_TILE_S_FP8_T);
+        tile_copy_to_vec_cvt(
+                S_tile, S_tile_packed, uchar4, CONVERT_TILE_S_FP8_T, 4);
         tile_store_t_sys_src2(S_tile_packed, (local uint *)S_slm,
                 ugemm_vs_sg_tile_n, ugemm_kq_wg_tile_m / 4, sg_i0_kq / 4,
                 sg_j0_kq, 8);
 #else
         /* Convert to half or bf16, VNNI format */
-        tile_copy_to_vec2_cvt(
-                S_tile, S_tile_packed, VEC_TYPE2, CONVERT_TILE_FMA_T);
+#if VS_S_QUANT
+        tile_copy_to_vec_cvt(
+                S_tile, S_tile_packed, VEC_TYPE2, CONVERT_TILE_S_QUANT_T, 2);
+#else
+        tile_copy_to_vec_cvt(
+                S_tile, S_tile_packed, VEC_TYPE2, CONVERT_TILE_FMA_T, 2);
+#endif
 
         /* Store to SLM, in packed format */
         tile_store_t_sys_src2(S_tile_packed, (local uint *)S_slm,
@@ -1213,10 +1276,10 @@ micro_sdpa(const global KEY_DATA_T *K, const global QRY_DATA_T *Q,
 #else
         tile_elementwise(A_scale_tile, native_vrecip);
 #endif
-#if VS_S_FP8
-#define undo_s_fp8_scale(x) ((x) * (1.0f / VS_S_FP8_SCALE))
-        tile_elementwise(A_scale_tile, undo_s_fp8_scale);
-#undef undo_s_fp8_scale
+#if VS_S_QUANT
+#define descale_probs(x) ((x) * probs_descale)
+        tile_elementwise(A_scale_tile, descale_probs);
+#undef descale_probs
 #endif
         tile_hbroadcast_mul(&A_tile, A_scale_tile);
     }
