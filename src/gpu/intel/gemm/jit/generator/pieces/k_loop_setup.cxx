@@ -200,15 +200,51 @@ bool Generator<hw>::kLoopSetup(const GEMMProblem &problem, const GEMMStrategy &s
             kb_loadRem = std::min(kb_loadRem, strategy.kb_load);
         }
 
+    // Minimum K granularity of a remainder step (in elements). Matrix alignment applies to the leading
+    //  dimension, so it only constrains K for row-major A / column-major B. Otherwise, VNNI layouts cannot be
+    //  sliced below their crosspack. Shared by the data remainder rounding and the quantization remainder
+    //  group count so the two stay consistent.
+    auto kRemGran = [&](bool isA) -> int {
+        auto &X = isA ? problem.A : problem.B;
+        auto T = isA ? Ta_load : Tb_load;
+        auto &L = isA ? state.A_layout : state.B_layout;
+        bool kLeading = (isColMajor(X.layout) != isA);
+        return kLeading ? std::max<int>(1, X.alignment / T) : std::max<int>(1, L.crosspack());
+    };
+
     // Early-dequantized remainder loads cover at most one quantization group.
     bool aqGroupRem = problem.earlyDequantizeA() && !strategy.slmA && state.kaq > 1;
     bool bqGroupRem = problem.earlyDequantizeB() && !strategy.slmB && state.kbq > 1;
-    if (aqGroupRem) ka_loadRem = std::min(ka_loadRem, problem.aqGroupK);
-    if (bqGroupRem) kb_loadRem = std::min(kb_loadRem, problem.bqGroupK);
+    // If the group is smaller than the load, round the load up to a whole
+    // number of groups, without exceeding the alignment (in elements).
+    // If the group size does not divide the alignment evenly, stub.
+    auto roundToGroups = [&](int kLoadRem, int groupK, int alignElems, int kLoadMain) {
+        groupK = std::max(1, groupK);
+        if (groupK >= kLoadRem) return kLoadRem;
+        // alignElems is already a multiple of groupK (lcm by the caller).
+        if (alignElems % groupK != 0) stub();
+        int r = alignElems;
+        // Clamp: remainder load must not exceed main load (loop sequencer
+        // requires backup lookahead <= head lookahead).
+        if (r > kLoadMain) r = kLoadMain;
+        if (r % groupK != 0 && groupK % r != 0)
+            stub("Clamped remainder load is not divisible by quantization group size");
+        return r;
+    };
+    if (aqGroupRem) {
+        int alignElems = lcm(kRemGran(true), std::max(1, problem.aqGroupK));
+        ka_loadRem = roundToGroups(ka_loadRem, problem.aqGroupK,
+                alignElems, strategy.ka_load);
+    }
+    if (bqGroupRem) {
+        int alignElems = lcm(kRemGran(false), std::max(1, problem.bqGroupK));
+        kb_loadRem = roundToGroups(kb_loadRem, problem.bqGroupK,
+                alignElems, strategy.kb_load);
+    }
 
     // Fragment the A, B layouts into smaller blocks (usually 1 row/column) for remainder loads.
-    state.A_layoutRem = state.A_layout.trySlice(state.A_addrsRem, state.A_addrs, true,  0, ka_loadRem, strategy.A.padded);
-    state.B_layoutRem = state.B_layout.trySlice(state.B_addrsRem, state.B_addrs, false, 0, kb_loadRem, strategy.B.padded);
+    state.A_layoutRem = state.A_layout.tryCreateFromSlice(state.A_addrsRem, state.A_addrs, true,  0, ka_loadRem, strategy.A.padded);
+    state.B_layoutRem = state.B_layout.tryCreateFromSlice(state.B_addrsRem, state.B_addrs, false, 0, kb_loadRem, strategy.B.padded);
     if (!state.A_layoutRem || !state.B_layoutRem) return false;
 
     // Add k masking now for block 2D loads. Otherwise it is done later, or not at all.
@@ -277,7 +313,7 @@ bool Generator<hw>::kLoopSetup(const GEMMProblem &problem, const GEMMStrategy &s
             bool success = false;
 
             if (h < int(Ai_addrsK.size())) {
-                Ai_layoutK[h] = Ai_layoutRem.trySlice(Ai_addrsK[h], state.Ai_addrs, true, h, h + 1, state.Ai_strategy.padded);
+                Ai_layoutK[h] = Ai_layoutRem.tryCreateFromSlice(Ai_addrsK[h], state.Ai_addrs, true, h, h + 1, state.Ai_strategy.padded);
                 success = Ai_layoutK[h].valid();
             }
 
@@ -287,7 +323,7 @@ bool Generator<hw>::kLoopSetup(const GEMMProblem &problem, const GEMMStrategy &s
                 // Maybe the subblock is OK, but we didn't get an address register. Try again without
                 //  asking for address registers.
                 Ai_addrsK.resize(1);
-                Ai_layoutK[h] = Ai_layoutRem.trySlice(true, h, h + 1, state.Ai_strategy.padded, true);
+                Ai_layoutK[h] = Ai_layoutRem.tryCreateFromSlice(true, h, h + 1, state.Ai_strategy.padded, true);
                 success = Ai_layoutK[h].valid();
             }
 
@@ -318,7 +354,7 @@ bool Generator<hw>::kLoopSetup(const GEMMProblem &problem, const GEMMStrategy &s
             bool success = false;
 
             if (h < int(Bi_addrsK.size())) {
-                Bi_layoutK[h] = Bi_layoutRem.trySlice(Bi_addrsK[h], state.Bi_addrs, false, h, h + 1, state.Bi_strategy.padded);
+                Bi_layoutK[h] = Bi_layoutRem.tryCreateFromSlice(Bi_addrsK[h], state.Bi_addrs, false, h, h + 1, state.Bi_strategy.padded);
                 success = Bi_layoutK[h].valid();
             }
 
@@ -326,7 +362,7 @@ bool Generator<hw>::kLoopSetup(const GEMMProblem &problem, const GEMMStrategy &s
 
             if (!success) {
                 Bi_addrsK.resize(1);
-                Bi_layoutK[h] = Bi_layoutRem.trySlice(false, h, h + 1, state.Bi_strategy.padded, true);
+                Bi_layoutK[h] = Bi_layoutRem.tryCreateFromSlice(false, h, h + 1, state.Bi_strategy.padded, true);
                 success = Bi_layoutK[h].valid();
             }
 
@@ -374,20 +410,57 @@ bool Generator<hw>::kLoopSetup(const GEMMProblem &problem, const GEMMStrategy &s
 
     // Each early-dequantized remainder repack (dequantization) step must lie within one quantization group.
     //  This holds by construction for power-of-two sizes, as remainder loads are capped to one group.
-    if (aqGroupRem && problem.aqGroupK % std::min(ka_loadRem, ka_repackRem))
+    //  A step may also span a whole number of groups (kgroups * group size).
+    auto stepOK = [](int group, int step) {
+        return (group % step == 0) || (step % group == 0);
+    };
+    if (aqGroupRem && !stepOK(problem.aqGroupK, std::min(ka_loadRem, ka_repackRem)))
         stub("Unexpected remainder repack size for quantization group size");
-    if (bqGroupRem && problem.bqGroupK % std::min(kb_loadRem, kb_repackRem))
+    if (bqGroupRem && !stepOK(problem.bqGroupK, std::min(kb_loadRem, kb_repackRem)))
         stub("Unexpected remainder repack size for quantization group size");
 
-    // 2D quantization parameter remainder layouts cover a single group (K is assumed to be a multiple of the
-    //  group size), sharing address registers with the main layouts. Early parameters for A/B in SLM are
-    //  applied while copying to SLM, and need no remainder layouts.
+    // 2D quantization parameter remainder layouts cover kaqRemGroups/kbqRemGroups groups (K is assumed to be
+    //  a multiple of the group size), sharing address registers with the main layouts. Early parameters for
+    //  A/B in SLM are applied while copying to SLM, and need no remainder layouts.
+    {
+        // Number of groups covered by one remainder step: as many as the K granularity requires (at least 1),
+        //  limited to the groups held in the main layout (the remainder address increment and load period
+        //  must agree). Late parameters are always handled one group at a time.
+        auto qRemGroups = [&](bool isA, bool anyLate) {
+            int groupK = std::max(1, isA ? problem.aqGroupK : problem.bqGroupK);
+            int kq = isA ? state.kaq : state.kbq;
+            int groups = std::max(1, kRemGran(isA) / groupK);
+            if (kq > 0) groups = std::min(groups, kq);
+            if (anyLate) {
+                // Late remainder steps cover a single group; not supported if multiple groups are required.
+                //  Late parameters are loaded/applied per group independently of the data loads, so matrix
+                //  alignment does not matter here. The indivisible K step is the outer product step, or the
+                //  crosspack when K is not the contiguous dimension (VNNI layouts cannot be sliced below it).
+                auto &X = isA ? problem.A : problem.B;
+                auto &L = isA ? state.A_layout : state.B_layout;
+                bool kLeading = (isColMajor(X.layout) != isA);
+                int lateGran = std::max<int>(minOPCount, kLeading ? 1 : L.crosspack());
+                if (lateGran > groupK || groupK % lateGran != 0)
+                    stub("Late quantization remainder spanning multiple groups is not supported");
+                groups = 1;
+            }
+            return groups;
+        };
+
+        bool anyLateA = (problem.needsBGroupSums() && !state.A_offsetLayout.empty())
+                     || (state.lateScale2DA && !state.A_scaleLayout.empty()) || !state.Ag_layout.empty();
+        bool anyLateB = (problem.needsAGroupSums() && !state.B_offsetLayout.empty())
+                     || (state.lateScale2DB && !state.B_scaleLayout.empty()) || !state.Bg_layout.empty();
+        state.kaqRemGroups = qRemGroups(true,  anyLateA);
+        state.kbqRemGroups = qRemGroups(false, anyLateB);
+
     auto sliceQRem = [&](bool isA, bool late, const RegisterLayout &layout, RegisterLayout &layoutRem,
                          const vector<RegisterRange> &addrs, vector<RegisterRange> &addrsRem) {
         bool slm = isA ? strategy.slmA : strategy.slmB;
         if (layout.empty() || (slm && !late)) return;
-        layoutRem = layout.trySlice(addrsRem, addrs, isA, 0, 1, layout.addressingStrategy().padded);
-        if (!layoutRem) stub("Could not slice quantization parameters to a single group");
+        int groups = isA ? state.kaqRemGroups : state.kbqRemGroups;
+        layoutRem = layout.tryCreateFromSlice(addrsRem, addrs, isA, 0, groups, layout.addressingStrategy().padded);
+        if (!layoutRem) stub("Could not slice quantization parameters to RemGroups");
     };
 
     sliceQRem(true,  problem.needsBGroupSums(), state.A_offsetLayout, state.A_offsetLayoutRem, state.A_offsetAddrs, state.A_offsetAddrsRem);
@@ -396,6 +469,7 @@ bool Generator<hw>::kLoopSetup(const GEMMProblem &problem, const GEMMStrategy &s
     sliceQRem(false, problem.needsAGroupSums(), state.B_offsetLayout, state.B_offsetLayoutRem, state.B_offsetAddrs, state.B_offsetAddrsRem);
     sliceQRem(false, state.lateScale2DB,        state.B_scaleLayout,  state.B_scaleLayoutRem,  state.B_scaleAddrs,  state.B_scaleAddrsRem);
     sliceQRem(false, true,                      state.Bg_layout,      state.Bg_layoutRem,      state.Bg_addrs,      state.Bg_addrsRem);
+    }
 
     int crosspackA, crosspackB, tileM_A, tileK_A, tileK_B, tileN_B;
     std::tie(crosspackA, crosspackB) = targetKernelCrosspack(hw, problem, strategy);
