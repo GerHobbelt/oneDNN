@@ -293,10 +293,20 @@ status_t micro_fwd_t::pd_t::init_conf_microkernels(
         problem.Ta = problem.Tb = Type::bf16;
     } else if (desc()->qry_md()->data_type == data_type::f32) {
         problem.Ta = problem.Tb = Type::f32;
+    } else if (desc()->qry_md()->data_type == data_type::f8_e4m3) {
+        if (q_slm_fp8()) {
+            // Q stays fp8 through SLM
+            problem.Ta = problem.Tb = Type::hf8;
+        } else {
+            // Q is upconverted to f16
+            problem.Tb_ext = Type::f16;
+            problem.Ta = problem.Tb = Type::f16;
+        }
     } else {
-        VCHECK_SDPA_COND(utils::one_of(desc()->qry_md()->data_type,
-                                 data_type::f16, data_type::bf16),
-                "Q tensor's data type must be bf16 or f16");
+        VCHECK_SDPA_COND(
+                utils::one_of(desc()->qry_md()->data_type, data_type::f16,
+                        data_type::bf16, data_type::f8_e4m3),
+                "Q tensor's data type must be bf16, f16, or f8_e4m3");
     }
     problem.Tc = problem.Tc_ext = Type::f32;
     problem.Ts = problem.Tc;
@@ -359,7 +369,7 @@ status_t micro_fwd_t::pd_t::init_conf_microkernels(
     problem_kq.A.setAlignment(k_align);
     problem_kq.B.setAlignment(64); // Q is packed in VNNI format in SLM
     if (use_systolic_ukernel()) {
-        problem_kq.B.crosspack = 2;
+        problem_kq.B.crosspack = q_slm_fp8() ? 4 : 2;
         problem_kq.B.tileR = into<uint16_t>(d_max());
         problem_kq.B.tileC = into<uint16_t>(sg_size());
     }
@@ -396,6 +406,12 @@ status_t micro_fwd_t::pd_t::init_conf_microkernels(
     auto problem_vs = std::move(problem);
     problem_vs.Tc = problem_vs.Ts
             = (vs_acc_dt() == data_type::f16) ? Type::f16 : Type::f32;
+    if (pv_fp8()) {
+        problem_vs.Ta = Type::hf8;
+        problem_vs.Tb = problem_vs.Tb_ext = Type::hf8;
+    } else if (desc()->qry_md()->data_type == data_type::f8_e4m3) {
+        problem_vs.Tb = problem_vs.Tb_ext = Type::f16;
+    }
 
     bool vs_common_scales = with_quantize_common(d->vs_scales);
     bool vs_common_zp = with_quantize_common(d->vs_zero_points);
@@ -435,7 +451,7 @@ status_t micro_fwd_t::pd_t::init_conf_microkernels(
             gemm_desc_t::get_ld(*desc()->val_md()) * val_mdw.data_type_size());
     problem_vs.A.setAlignment(alignment_for_md(val_mdw, ldv));
     problem_vs.B.setAlignment(64); // S is packed in SLM
-    if (use_systolic_ukernel()) { problem_vs.B.crosspack = 16; }
+    if (use_systolic_ukernel()) { problem_vs.B.crosspack = pv_fp8() ? 32 : 16; }
 
     ukernel_params.problem_vs = {problem_vs};
 
@@ -902,6 +918,8 @@ status_t micro_fwd_t::pd_t::init_conf(const impl::engine_t *engine) {
     init_conf_common(conf, this);
     conf.d_max_kq = d_max_kq();
     conf.d_max_v = d_max_v();
+    conf.q_slm_fp8 = q_slm_fp8();
+    conf.pv_fp8 = pv_fp8();
 
     conf.require_stateless_addressing = has_large_buffers();
 
@@ -1147,6 +1165,12 @@ status_t micro_fwd_params_t::get_kernel_ctx(
     def_data_type(kernel_ctx, val_data_t, "VAL");
     def_data_type(kernel_ctx, dst_data_t, "DST");
     def_data_type(kernel_ctx, msk_data_t, "MSK");
+
+    const bool any_hf8 = utils::one_of(
+            data_type::f8_e4m3, key_data_t, qry_data_t, val_data_t);
+    if (any_hf8) kernel_ctx.define_int("MATH_UTILS_DECLARE_HF8", 1);
+    kernel_ctx.define_int("QRY_SLM_FP8", q_slm_fp8);
+    kernel_ctx.define_int("VS_S_FP8", pv_fp8);
 
     def_data_type(kernel_ctx, key_scales_data_t, "KEY_ATTR_SCALES");
     def_data_type(kernel_ctx, value_scales_data_t, "VAL_ATTR_SCALES");
