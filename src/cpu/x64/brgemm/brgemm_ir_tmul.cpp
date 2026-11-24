@@ -72,16 +72,45 @@ struct tmul_compute_path_t : public compute_path_t {
         }
     }
 
+    // One prefetch per row of each accumulator tile, the lines that
+    // `store_accumulator()` stores the tile to.
+    std::vector<std::vector<prefetch_t>> c_prefetches(const conf_t &cfg,
+            const out_block_t &blk, ir::vreg_t store_ptr) const override {
+
+        const int n_m = m_tiles(cfg, blk);
+        const int n_n = blk.ld_block2;
+        std::vector<std::vector<prefetch_t>> prefetches(n_m * n_n);
+
+        for (int m = 0; m < n_m; m++) {
+            for (int n = 0; n < n_n; n++) {
+                const int i = m * n_n + n;
+                const dim_t off = c_tile_off(cfg, blk, m, n);
+                const int rows = c_tile_shape(cfg, blk, m, n).rows;
+                prefetches[i].reserve(rows);
+                for (int r = 0; r < rows; r++) {
+                    const dim_t row_off = off + r * cfg.c_off(1, 0);
+                    prefetches[i].push_back(
+                            {store_ptr, row_off, ir::prefetch_kind_t::write});
+                }
+            }
+        }
+        return prefetches;
+    }
+
     // Loads an A tile for each M tile and a B tile for each N tile, and
     // multiplies each pair into its accumulator. The order follows
     // `gemm_microkernel_amx()` in `jit_brgemm_amx_uker.cpp`, which issues each
     // multiplication after the next tile load. For 2x2 tiles the order is A0 B0
     // B1 T00 A1 T01 T10 T11, where Tmn multiplies into the accumulator
     // (`m`, `n`). The `tmma` into accumulator `i` is the (`i` + 1)-th one.
+    //
+    // The prefetches of accumulator `i` in `interleave` go before the `tmma`
+    // into it. Every store of the accumulator follows its `tmma` in the last K
+    // step of the block, so each prefetch precedes the store of its line.
     void emit_microkernel(ir::ir_t &ir, const conf_t &cfg,
             const out_block_t &blk, const std::vector<ir::vreg_t> &acc,
             ir::vreg_t a_ptr, ir::vreg_t b_ptr, dim_t rd_start, int rd_loop,
-            const k_step_stores_t &stores) const override {
+            const k_step_interleave_t &interleave) const override {
 
         const compute_path_conf_t &compute_path = cfg.compute_path;
 
@@ -90,6 +119,7 @@ struct tmul_compute_path_t : public compute_path_t {
 
         const int n_m = m_tiles(cfg, blk);
         const int n_n = blk.ld_block2;
+        const int n_acc = (int)acc.size();
         std::vector<ir::vreg_t> a(n_m, ir::vreg_t::none);
         std::vector<ir::vreg_t> b(n_n, ir::vreg_t::none);
 
@@ -113,17 +143,22 @@ struct tmul_compute_path_t : public compute_path_t {
                 // of the previous M tile when `n` is 0.
                 if (n > 0) {
                     const int i = m * n_n + n - 1;
+                    emit_prefetches_before_tmma(ir, interleave, i);
                     ir.tmma(acc[i], a[m], b[n - 1]);
-                    emit_stores_after_tmma(ir, cfg, blk, acc, stores, i + 1);
+                    emit_stores_after_tmma(
+                            ir, cfg, blk, acc, interleave, i + 1);
                 } else if (m > 0) {
                     const int i = m * n_n - 1;
+                    emit_prefetches_before_tmma(ir, interleave, i);
                     ir.tmma(acc[i], a[m - 1], b[n_n - 1]);
-                    emit_stores_after_tmma(ir, cfg, blk, acc, stores, i + 1);
+                    emit_stores_after_tmma(
+                            ir, cfg, blk, acc, interleave, i + 1);
                 }
             }
         }
+        emit_prefetches_before_tmma(ir, interleave, n_acc - 1);
         ir.tmma(acc.back(), a.back(), b.back());
-        emit_stores_after_tmma(ir, cfg, blk, acc, stores, (int)acc.size());
+        emit_stores_after_tmma(ir, cfg, blk, acc, interleave, n_acc);
     }
 
 private:
@@ -184,6 +219,17 @@ private:
         ir.tstore(c_ptr, c_tile_off(cfg, blk, m, n), acc[i], c_stride_);
     }
 
+    // Emits the prefetches of `interleave` for accumulator `i`, which go before
+    // the `tmma` into it.
+    static void emit_prefetches_before_tmma(
+            ir::ir_t &ir, const k_step_interleave_t &interleave, int i) {
+
+        if (interleave.prefetches.empty()) return;
+        for (const prefetch_t &p : interleave.prefetches[i]) {
+            ir.prefetch(p.ptr, p.off, p.kind);
+        }
+    }
+
     // Emits what follows the `n_tmma`-th `tmma` of a K step of `blk`: the
     // stores of `prev`, the loads or zeroes that `init_or_load_pos()` places
     // there, then at most one store of an accumulator of `blk`.
@@ -194,27 +240,29 @@ private:
     // after its last `tmma`.
     void emit_stores_after_tmma(ir::ir_t &ir, const conf_t &cfg,
             const out_block_t &blk, const std::vector<ir::vreg_t> &acc,
-            const k_step_stores_t &stores, int n_tmma) const {
+            const k_step_interleave_t &interleave, int n_tmma) const {
 
-        const prev_block_t &prev = stores.prev;
+        const prev_block_t &prev = interleave.prev;
         const int n_acc = (int)acc.size();
 
         for (int i = 0; i < (int)prev.acc.size(); i++) {
             if (prev_store_pos(i, n_acc, prev) != n_tmma) continue;
-            store_accumulator(ir, cfg, prev.blk, prev.acc, i, stores.store_ptr);
+            store_accumulator(
+                    ir, cfg, prev.blk, prev.acc, i, interleave.store_ptr);
         }
         for (int i = 0; i < n_acc; i++) {
             if (init_or_load_pos(i, n_acc, prev) != n_tmma) continue;
-            init_or_load_accumulator(ir, cfg, blk, acc, i, stores.c_ptr);
+            init_or_load_accumulator(ir, cfg, blk, acc, i, interleave.c_ptr);
         }
 
-        if (stores.acc_stores == acc_stores_t::none) return;
+        if (interleave.acc_stores == acc_stores_t::none) return;
 
         int delay = 0;
-        if (stores.acc_stores == acc_stores_t::next_block) delay = store_delay;
+        if (interleave.acc_stores == acc_stores_t::next_block)
+            delay = store_delay;
         const int stored = n_tmma - 1 - delay;
         if (stored >= 0)
-            store_accumulator(ir, cfg, blk, acc, stored, stores.store_ptr);
+            store_accumulator(ir, cfg, blk, acc, stored, interleave.store_ptr);
     }
 
     // Returns the number of the `tmma` of the first K step after which the

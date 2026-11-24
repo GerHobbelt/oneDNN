@@ -36,6 +36,9 @@ namespace cpu {
 namespace aarch64 {
 
 template <cpu_isa_t isa>
+DEFINE_PD_CREATE(jit_uni_shuffle_t<isa>::pd_t)
+
+template <cpu_isa_t isa>
 status_t jit_uni_shuffle_t<isa>::pd_t::init(const engine_t *engine) {
     using namespace format_tag;
     using namespace data_type;
@@ -50,7 +53,7 @@ status_t jit_uni_shuffle_t<isa>::pd_t::init(const engine_t *engine) {
 
     conf_.data_type = src_d.data_type();
 
-    const bool ok = is_superset(get_max_cpu_isa(), isa)
+    const bool ok = mayiuse(isa)
             && utils::one_of(conf_.data_type, f32, s32, bf16)
             && src_d.data_type() == dst_d.data_type()
             && platform::has_data_type_support(conf_.data_type)
