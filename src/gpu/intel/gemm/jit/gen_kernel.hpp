@@ -70,6 +70,9 @@ struct gen_desc_t {
     const gemmstone::GEMMProblem *problem() const { return &problem_; }
     const gemmstone::GEMMStrategy *strategy() const { return &strategy_; }
     std::string str() const;
+    const std::string &resolved_str() const { return resolved_str_; }
+    // Kernel identity, 16 hex digits: serialize() bytes and the launch k0/wgK.
+    std::string hash() const;
 
     const gemmstone::CommonDriverInfo *driver_info() const {
         return &driver_info_;
@@ -107,6 +110,7 @@ struct gen_desc_t {
     void set_kernel_override(const std::string &kernel) {
         kernel_override_ = kernel;
     }
+    bool has_override() const { return !kernel_override_.empty(); }
     // Why the override does not run.
     const std::string &reject_reason() const { return reject_reason_; }
 
@@ -123,9 +127,14 @@ protected:
     gemmstone::CommonDriverInfo driver_info_;
 
     bool efficient_64b_ = false;
+    char catalog_hw_ = 0;
 
     std::string kernel_override_;
+    std::string resolved_str_;
     std::string reject_reason_;
+    // The nocopy driver launches k-blocks with beta = 1 after the first,
+    // so beta must be a runtime argument when k spans several blocks.
+    bool k_chunk_beta_ = false;
 
     /* optional information to fine-tune kernel */
     int m_ = -1, n_ = -1, k_ = -1;
@@ -133,9 +142,25 @@ protected:
     bool disable_systolic_ = false;
     bool relaxed_acc_ = false;
 
-    status_t finalize(const char *tags);
+    status_t finalize(
+            const char *tags, const gemmstone::EvaluateParams &eval_params);
     // Throws.
     void apply_strategy(std::string str);
+    struct resolved_launch_t {
+        gemmstone::GEMMStrategy strategy; // Preflighted.
+        gemmstone::EvaluateAuxOutput aux;
+        bool variable_beta; // Caller clears problem_.beta.
+    };
+    // Throws.
+    resolved_launch_t resolve_launch(const gemmstone::GEMMStrategy &s,
+            const gemmstone::kcatalog::Entry &base, const char *tags,
+            const gemmstone::EvaluateParams &eval_params) const;
+    // Catalog row with final k-parallel decisions, unpreflighted; may clear
+    // problem_.beta; throws.
+    gemmstone::GEMMStrategy resolve_row_strategy(
+            const gemmstone::kcatalog::Entry &entry, const char *tags,
+            const gemmstone::EvaluateParams &eval_params);
+    // Fixups shared by the trial and the final preflight.
     void prepare(gemmstone::GEMMStrategy &st, gemmstone::GEMMProblem &problem,
             const char *tags) const;
     gemmstone::CommonDriverInfo driver_info_of(
@@ -167,6 +192,8 @@ struct gen_nocopy_desc_t : public gen_desc_t {
     status_t finalize();
 
 private:
+    void update_types();
+
     std::string tags_;
     gemmstone::EvaluateParams eval_params_;
     gemmstone::Type Ts_;
