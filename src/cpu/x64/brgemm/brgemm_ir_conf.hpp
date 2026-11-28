@@ -70,6 +70,8 @@ struct out_block_t {
 //   output       - the output path: beta, the bias, the scales, and the
 //                  attribute post-ops
 //
+// It also holds one store configuration per value of `do_post_ops`.
+//
 // Every field is a build-time constant.
 
 // How the product is computed. The caller chooses it when it creates the
@@ -104,18 +106,13 @@ enum class tail_grouping_t { separate, grouped };
 //   innermost_loop        - which of the M and N levels is inside the other
 //   n_tail_grouping       - which N block holds the partial vector register
 //                           or tile
-//   interleave_acc_stores - the accumulators are stored in the K steps when
-//                           the batch and K levels are unrolled, see
-//                           `block_acc_stores()`
-//   prefetch_c            - each block prefetches for write the C or D lines
-//                           it stores
 //   batch_kind            - how a batch element gives the address of its A
 //                           and B
 //   max_bs                - maximum batch size known at IR generation time
 //   var_bs                - the batch size can change on each call, up to
 //                           `max_bs`. The kernel reads `BS`.
 //   load_dim              - N, the columns of C
-//   lda/ldb/ldc           - leading dimensions of A, B, and C, in elements
+//   lda/ldb/ldc/ldd       - leading dimensions of A, B, C, and D, in elements
 //   bd_block              - M rows per block
 //   ld_block              - N elements per vector register or tile
 //   ld_block2             - vector registers or tiles of N per block
@@ -136,13 +133,11 @@ struct loop_conf_t {
     level_form_t k_form = level_form_t::looped;
     brgemm_kernel_innermost_loop_t innermost_loop = brgemm_ld_loop_innermost;
     tail_grouping_t n_tail_grouping = tail_grouping_t::separate;
-    bool interleave_acc_stores = false;
-    bool prefetch_c = false;
     brgemm_batch_kind_t batch_kind = brgemm_addr;
     dim_t max_bs = 0;
     bool var_bs = true;
     dim_t load_dim = 0;
-    dim_t lda = 0, ldb = 0, ldc = 0;
+    dim_t lda = 0, ldb = 0, ldc = 0, ldd = 0;
     int bd_block = 0, ld_block = 0, ld_block2 = 0, rd_block = 0;
     dim_t bdb = 0, ldb2 = 0, rdb = 0;
     int bdb_tail = 0, ldb2_tail = 0, ldb_tail = 0, rdb_tail = 0;
@@ -200,41 +195,65 @@ enum class output_stage_t {
 // Output path configuration.
 //
 //   beta            - output scaling: 0 overwrites C, 1 accumulates into C
-//   dt_c            - element data type of C and D in memory
+//   dt_c            - element data type of C in memory
+//   dt_d            - element data type of D in memory
 //   dt_bias         - element data type of the bias
 //   post_ops        - the attribute post-ops, applied through the post-ops
 //                     injector
 //   dst_md          - the destination memory descriptor, which a binary
 //                     post-op needs to locate its right-hand-side argument
 //   dt_src_scales / dt_wei_scales - element data type of each scale
-//   post_ops_stages - the stages of a post-ops call, in the order they run
 //
 // Adding C and the store are not stages. The builder emits them on every
 // call: adding C before the stages when `beta` is 1, and the store after them.
 struct output_conf_t {
     float beta = 0.0f;
     data_type_t dt_c = data_type::undef;
+    data_type_t dt_d = data_type::undef;
     data_type_t dt_bias = data_type::undef;
     post_ops_t post_ops;
     memory_desc_t dst_md;
     data_type_t dt_src_scales = data_type::undef;
     data_type_t dt_wei_scales = data_type::undef;
-    std::vector<output_stage_t> post_ops_stages;
+};
+
+// Store configuration of one kind of call.
+//
+//   to_d                  - the blocks are stored to D through `ptr_D`, to C
+//                           otherwise
+//   stages                - the output stages, in the order they run before
+//                           the store
+//   interleave_acc_stores - the accumulators are stored in the K steps when
+//                           the batch and K levels are unrolled, see
+//                           `block_acc_stores()`
+//   prefetch              - each block prefetches for write the lines it
+//                           stores
+struct store_conf_t {
+    bool to_d = false;
+    std::vector<output_stage_t> stages;
+    bool interleave_acc_stores = false;
+    bool prefetch = false;
 
     bool has_stage(output_stage_t stage) const {
-        return std::find(post_ops_stages.begin(), post_ops_stages.end(), stage)
-                != post_ops_stages.end();
+        return std::find(stages.begin(), stages.end(), stage) != stages.end();
     }
-
-    // True if the kernel has anything to apply on a post-ops call.
-    bool has_post_ops() const { return !post_ops_stages.empty(); }
 };
 
 // Builder configuration.
 //
-//   loop         - loop nest configuration
-//   compute_path - compute path configuration
-//   output       - output path configuration
+//   loop                   - loop nest configuration
+//   compute_path           - compute path configuration
+//   output                 - output path configuration
+//   store_without_post_ops - store configuration of the calls with
+//                            `do_post_ops == 0`, and of every call when
+//                            post-ops are not applicable
+//   store_with_post_ops    - store configuration of the calls with
+//                            `do_post_ops != 0` when post-ops are applicable
+//
+// A call without post-ops applies no output stage, so only
+// `store_with_post_ops` has output stages. Code that emits a loop nest reads
+// the store configuration of that nest. Code that needs to know whether the
+// kernel has an output stage, such as the bias, reads `store_with_post_ops`.
 //
 // The member functions derive the addressing of the builder from the module
 // configurations.
@@ -242,8 +261,17 @@ struct conf_t {
     loop_conf_t loop;
     compute_path_conf_t compute_path;
     output_conf_t output;
+    store_conf_t store_without_post_ops;
+    store_conf_t store_with_post_ops;
 
-    // Element sizes in bytes of A, B, C, and the bias. The bias size is 0
+    // True if a post-ops call has anything to apply, that is if
+    // `store_with_post_ops` has output stages. Otherwise the kernel ignores
+    // `do_post_ops` and stores every call as `store_without_post_ops` says.
+    bool are_post_ops_applicable() const {
+        return !store_with_post_ops.stages.empty();
+    }
+
+    // Element sizes in bytes of A, B, C, D, and the bias. The bias size is 0
     // without a bias.
     int dt_sz_a() const {
         return (int)types::data_type_size(compute_path.dt_a);
@@ -252,15 +280,16 @@ struct conf_t {
         return (int)types::data_type_size(compute_path.dt_b);
     }
     int dt_sz_c() const { return (int)types::data_type_size(output.dt_c); }
+    int dt_sz_d() const { return (int)types::data_type_size(output.dt_d); }
     int dt_sz_bias() const {
-        return output.has_stage(output_stage_t::bias)
+        return store_with_post_ops.has_stage(output_stage_t::bias)
                 ? (int)types::data_type_size(output.dt_bias)
                 : 0;
     }
     // Element size in bytes of a per-N weights scale, 0 for a common one,
     // which is never indexed.
     int dt_sz_wei_scales() const {
-        return output.has_stage(output_stage_t::wei_scale_per_n)
+        return store_with_post_ops.has_stage(output_stage_t::wei_scale_per_n)
                 ? (int)types::data_type_size(output.dt_wei_scales)
                 : 0;
     }
@@ -268,7 +297,7 @@ struct conf_t {
     // Distance in bytes a B load prefetches ahead, one K block of B rows.
     dim_t rdb_b_off() const { return dt_sz_b() * loop.rd_block * loop.ldb; }
 
-    // Byte offset of an element of A, B, C, the bias, or a per-N weights
+    // Byte offset of an element of A, B, C, D, the bias, or a per-N weights
     // scale. `bd` is the row, `rd` the K index, and `ld` the N index of the
     // element, counted from where the pointers stand. The immediate of a
     // pointer move comes from the same functions. B keeps `vnni_granularity` K
@@ -289,6 +318,20 @@ struct conf_t {
 
     dim_t c_off(dim_t bd, dim_t ld) const {
         return dt_sz_c() * (bd * loop.ldc + ld);
+    }
+
+    dim_t d_off(dim_t bd, dim_t ld) const {
+        return dt_sz_d() * (bd * loop.ldd + ld);
+    }
+
+    // Byte offset of an element and `mem_dt` of the stores to C or D, whichever
+    // `store_cfg` selects.
+    dim_t store_off(const store_conf_t &store_cfg, dim_t bd, dim_t ld) const {
+        return store_cfg.to_d ? d_off(bd, ld) : c_off(bd, ld);
+    }
+
+    data_type_t store_dt(const store_conf_t &store_cfg) const {
+        return store_cfg.to_d ? output.dt_d : output.dt_c;
     }
 
     // One bias value per output column, so the offset has no row term.

@@ -16,6 +16,9 @@
 
 #include "utils/engine.hpp"
 
+#include "dnnl_common.hpp"
+#include "dnnl_memory.hpp"
+
 #if DNNL_GPU_RUNTIME == DNNL_RUNTIME_OCL
 #include "oneapi/dnnl/dnnl_ocl.hpp"
 #endif
@@ -89,11 +92,37 @@ engine_t::engine_t(dnnl_engine_kind_t engine_kind) {
             DNN_SAFE_V(dnnl_invalid_arguments);
         }
     }
+    if (memory_compression != memory_compression_t::def
+            && memory_kind != memory_kind_ext_t::usm
+            && memory_kind != memory_kind_ext_t::usm_device) {
+        BENCHDNN_PRINT(0, "%s\n",
+                "Error: --memory-compression requires --memory-kind=usm or "
+                "usm_device.");
+        DNN_SAFE_V(dnnl_invalid_arguments);
+    }
+    if (engine_kind != dnnl_cpu
+            && memory_compression != memory_compression_t::def
+            && !is_memory_compression_supported(*this)) {
+        BENCHDNN_PRINT(0, "%s\n",
+                "Error: --memory-compression requires an Intel GPU driver "
+                "with compression hints (OpenCL, Level Zero, or SYCL on "
+                "Level Zero).");
+        DNN_SAFE_V(dnnl_invalid_arguments);
+    }
     // Temporary workaround.
     // TODO: make mode-modifier=M by default for perf on GPU.
     // TODO-TODO: make mode-modifier=M by default (including CPU).
     if (has_bench_mode_bit(mode_bit_t::perf) && engine_kind == dnnl_gpu) {
         bench_mode_modifier |= mode_modifier_t::no_ref_memory;
+    }
+    if (engine_kind == engine_tgt_kind && fill_input != fill_input_t::random
+            && (!has_bench_mode_modifier(mode_modifier_t::no_ref_memory)
+                    || !has_bench_mode_bit(mode_bit_t::exec)
+                    || has_bench_mode_bit(mode_bit_t::sim))) {
+        BENCHDNN_PRINT(0, "%s\n",
+                "Error: --fill requires a performance mode without reference "
+                "memory (--mode=F, --mode=P on GPU, or --mode-modifier=M).");
+        DNN_SAFE_V(dnnl_invalid_arguments);
     }
 }
 
