@@ -16,12 +16,25 @@
 ################################################################################
 
 import argparse
+import contextlib
+import multiprocessing
 import os
 import subprocess
 import sys
+import tempfile
 from argparse import RawTextHelpFormatter
 from collections import defaultdict
-from typing import IO, Dict, List
+from concurrent.futures import ProcessPoolExecutor
+from typing import IO, Any, Dict, List, Tuple
+
+# Execution runs are serialized across worker processes since they compete for
+# the device, while creation runs are safe to overlap.
+exec_lock: Any = contextlib.nullcontext()
+
+
+def init_worker(lock):
+    global exec_lock
+    exec_lock = lock
 
 
 class TestingException(RuntimeError):
@@ -48,8 +61,13 @@ def convert_dir_benchdnn2verbose(dir):
     return mapping.get(dir, "undef")
 
 
-def filter_verbose(verbose: IO[str], driver: str, filter_event: str):
-    found_cases: List[str] = []
+def filter_verbose(
+    verbose: IO[str], driver: str, filter_event: str
+) -> List[Tuple[str, str]]:
+    """
+    Returns a verbose line and a benchdnn reproducer for each found case.
+    """
+    found_cases: List[Tuple[str, str]] = []
     tentative_cases: Dict[str, List[str]] = defaultdict(list)
     for line in iter(verbose.readline, ""):
         if "__REPRO" in line:
@@ -74,7 +92,7 @@ def filter_verbose(verbose: IO[str], driver: str, filter_event: str):
                 raise FailedCase(status, repro)
             elif not cases:
                 continue
-            found_cases.append(cases[-1])
+            found_cases.append((cases[-1], repro))
         elif line.startswith("onednn_verbose,"):
             # Detect driver
             parts = line.split(",")
@@ -114,19 +132,19 @@ def filter_verbose(verbose: IO[str], driver: str, filter_event: str):
             if prop_kind != "undef":
                 # In case the reproducer uses the default prop kind
                 tentative_cases["undef"].append(without_time)
-    return "\n".join(found_cases)
+    return found_cases
 
 
-def generate_verbose(path_to_benchdnn, engine, driver, batch):
+def run_benchdnn(path_to_benchdnn, engine, driver, batch, use_exec):
     benchdnn_exe = path_to_benchdnn + "/benchdnn"
     sub_env = os.environ.copy()
     sub_env["ONEDNN_PRIMITIVE_CACHE_CAPACITY"] = "0"
+    # Spinning threads of concurrent benchdnn runs oversubscribe the cores.
+    sub_env.setdefault("OMP_WAIT_POLICY", "passive")
 
-    # Runtime dimension require execution verbose output.
-    # BRGEMM driver through ukernel API supports verbose only at execution.
     profile_mode = "create"
     benchdnn_mode = "I"
-    if driver in ("matmul", "reorder", "brgemm"):
+    if use_exec:
         profile_mode = "exec"
         benchdnn_mode = "R"
     filter_event = "exec" if benchdnn_mode == "R" else "create"
@@ -169,7 +187,56 @@ def generate_verbose(path_to_benchdnn, engine, driver, batch):
          """)
 
 
-def generate_batch(verbose, driver):
+def generate_verbose(path_to_benchdnn, engine, driver, batch):
+    """
+    Returns verbose lines for the batch cases. Creation verbose is used where
+    possible since execution of every case is much slower.
+    """
+    # BRGEMM driver through ukernel API supports verbose only at execution.
+    if driver == "brgemm":
+        with exec_lock:
+            cases = run_benchdnn(path_to_benchdnn, engine, driver, batch, True)
+        return "\n".join(line for line, _ in cases)
+
+    cases = run_benchdnn(path_to_benchdnn, engine, driver, batch, False)
+    lines = [line for line, _ in cases]
+    # Creation verbose prints runtime dims as `*` in the shapes field, and
+    # their values appear only in execution verbose.
+    rt_ids = [i for i, line in enumerate(lines) if "*" in line.split(",")[-1]]
+    if not rt_ids:
+        return "\n".join(lines)
+
+    # A batch file is parsed by the driver and must not set the mode.
+    def is_batch_opt(opt):
+        if opt == f"--{driver}":
+            return False
+        return not opt.startswith(("--mode=", "--mode-modifier="))
+
+    # A directory removes its contents on any exit, including a failed write.
+    # A single temporary file must be closed before benchdnn can open it on
+    # Windows, so it would need `delete=False` and a manual removal instead.
+    with tempfile.TemporaryDirectory(prefix=f"{driver}.") as tmp_dir:
+        rt_batch = os.path.join(tmp_dir, "rt_cases")
+        # Closing flushes the batch before benchdnn reads it.
+        with open(rt_batch, "w") as fd:
+            for i in rt_ids:
+                opts = filter(is_batch_opt, cases[i][1].split())
+                fd.write(f"--reset {' '.join(opts)}\n")
+        with exec_lock:
+            rt_cases = run_benchdnn(
+                path_to_benchdnn, engine, driver, rt_batch, True
+            )
+    if len(rt_cases) != len(rt_ids):
+        raise TestingException(f"""
+             runtime dims cases mismatch: {len(rt_ids)} created,
+             {len(rt_cases)} executed
+             """)
+    for i, (line, _) in zip(rt_ids, rt_cases):
+        lines[i] = line
+    return "\n".join(lines)
+
+
+def generate_batch(verbose, driver, name):
     import verbose_converter  # type: ignore[import-not-found]
 
     verbose = verbose.splitlines()
@@ -192,14 +259,14 @@ def generate_batch(verbose, driver):
         agg_keys=aggregate_opts,
     )
 
-    filename = f"{driver}.test.generated"
+    filename = f"{name}.test.generated"
     output = data.get(driver, "")
     with open(filename, "w") as fd:
         fd.write(f"{output}\n")
     return filename
 
 
-def compare(driver, ref_v, comp_v):
+def compare(driver, name, ref_v, comp_v):
     def filter_lines(lines):
         for line in lines.splitlines():
             if driver in line:
@@ -257,7 +324,7 @@ def compare(driver, ref_v, comp_v):
         if accept_results(r, c):
             continue
         for log_type, content in file_map.items():
-            with open(f"{driver}.{log_type}.log", "w") as fd:
+            with open(f"{name}.{log_type}.log", "w") as fd:
                 fd.write(content)
         raise TestingException(f"""
              verboses do not match
@@ -267,19 +334,33 @@ def compare(driver, ref_v, comp_v):
 
 
 def test(path_to_benchdnn, engine, driver, batch):
+    # A driver may appear in a dataset with several batches running at once.
+    name = f"{driver}.{os.path.basename(batch)}"
     ref_verbose = generate_verbose(path_to_benchdnn, engine, driver, batch)
     # XXX: Maybe generate batch and run benchdnn for each verbose line
     # separately to detect error on case level and not on batch level?
     # The reason behind testing on batch level is that ref_verbose generator
     # might introduce multiple verbose lines for single line in batch file
-    com_batch = generate_batch(ref_verbose, driver)
+    com_batch = generate_batch(ref_verbose, driver, name)
     com_verbose = generate_verbose(path_to_benchdnn, engine, driver, com_batch)
-    compare(driver, ref_verbose, com_verbose)
+    compare(driver, name, ref_verbose, com_verbose)
     # XXX: Maybe run an additional loop
     #    ref -> ref verbose -> com 1 -> com 1 verbose -> com 2 -> com 2 verbose
     # Comparing com 1 and com 2 verbose instead would address the special cases
     # in accept_results. We can even compare just the cases where ref and com 1
     # don't match.
+
+
+def run_test(path_to_benchdnn, engine, driver, batch):
+    """
+    Returns the test status. An exception isn't propagated since it may fail
+    to pass through a process boundary.
+    """
+    try:
+        test(path_to_benchdnn, engine, driver, batch)
+    except Exception as e:
+        return f"FAILED {e!s}"
+    return "PASSED"
 
 
 def main():
@@ -316,23 +397,37 @@ def main():
     )
     args = args_parser.parse_args()
 
-    failed = False
+    cases = []
     with open(args.dataset, "r") as dataset:
         for case in dataset.readlines():
             case = case.split("#", 1)[0].strip()
             if not case:
                 continue
             driver, batch = case.split(",")
-            batch = batch.split("\n", 1)[0]
-            batch_file_path = f"{args.inputs_path}/{driver}/{batch}"
-            test_info = f"BENCHDNN TEST: {args.engine}, {driver}, {batch}"
-            try:
-                test(args.benchdnn_path, args.engine, driver, batch_file_path)
-            except Exception as e:
-                print(f"{test_info}: FAILED {e!s}")
-                failed = True
-            else:
-                print(f"{test_info}: PASSED")
+            cases.append((driver, batch.split("\n", 1)[0]))
+    if not cases:
+        return False
+
+    failed = False
+    with ProcessPoolExecutor(
+        max_workers=len(cases),
+        initializer=init_worker,
+        initargs=(multiprocessing.Lock(),),
+    ) as pool:
+        futures = [
+            pool.submit(
+                run_test,
+                args.benchdnn_path,
+                args.engine,
+                driver,
+                f"{args.inputs_path}/{driver}/{batch}",
+            )
+            for driver, batch in cases
+        ]
+        for (driver, batch), future in zip(cases, futures):
+            status = future.result()
+            print(f"BENCHDNN TEST: {args.engine}, {driver}, {batch}: {status}")
+            failed |= status != "PASSED"
     return failed
 
 
