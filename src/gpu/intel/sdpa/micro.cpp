@@ -1087,7 +1087,7 @@ status_t micro_bwd_t::pd_t::init_conf(const impl::engine_t *engine) {
     conf.require_stateless_addressing = has_large_buffers();
     conf.with_dS = with_dS();
     /* With k % 4 == 0 every dropout lane quad starts on a Philox block. */
-    conf.dropout_k_aligned = (desc()->keys() % 4 == 0);
+    conf.dropout_k_aligned = conf.dropout && (desc()->keys() % 4 == 0);
 
     const memory_desc_wrapper key_mdw(desc()->key_md());
     const memory_desc_wrapper val_mdw(desc()->val_md());
@@ -1281,7 +1281,7 @@ status_t micro_fwd_params_t::get_kernel_ctx(
     kernel_ctx.define_int("DROPOUT_USE_OFFSET", dropout_offset);
     kernel_ctx.define_int("DROPOUT_PER_ELEMENT",
             gpu_utils::dev_getenv("SDPA_DROPOUT_PER_ELEMENT", false));
-    // Xe-HPG needs volatile scale_tile (IGC miscompile); newer archs do not.
+    // Archs before Xe-HPC keep the volatile tile (IGC miscompile on Xe-HPG).
     kernel_ctx.define_int("DROPOUT_VOLATILE_SCALE_WORKAROUND", !arch_gte_hpc);
 
     micro::HWInformation hw_info;
@@ -1669,8 +1669,6 @@ static status_t append_dropout_args(const exec_ctx_t &ctx,
     if (is_fwd) {
         arg_list.append(CTX_OUT_STORAGE(DNNL_ARG_ATTR_DROPOUT_MASK));
     }
-    // The forward kernel gets the offset flag as a JIT constant.
-    if (!is_fwd) arg_list.append(static_cast<int>(conf.dropout_offset));
     if (conf.dropout_host_scalars) {
         int64_t scalar_seed = 0;
         int64_t scalar_offset = 0;
